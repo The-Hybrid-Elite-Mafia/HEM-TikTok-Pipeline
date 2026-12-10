@@ -7,7 +7,9 @@ Runs ONCE, top to bottom, per GitHub Actions trigger (no while-loops):
   2. Ask Claude for a JSON package: quote (<15 words), caption, 4-5 hashtags.
   3. Use FFmpeg to burn the quote (white, bold, word-wrapped, centered)
      into the glass display of 322683.mp4 -> output.mp4.
-  4. Send output.mp4 to TikTok through the official Content Posting API.
+  4. Deliver output.mp4: by default it goes into the "HEM TikTok Videos"
+     Google Drive folder (with a caption .txt) so Steven posts it himself.
+     Set the POST_TARGET variable to "tiktok" to use the TikTok API instead.
   5. Save the new quote to history.json (the workflow commits it back).
 """
 
@@ -21,6 +23,8 @@ import textwrap
 import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+import base64
 
 import anthropic
 import requests
@@ -68,6 +72,10 @@ COVER_Y = env_float("COVER_Y", 0.12)       # top edge (fraction of height)
 COVER_W = env_float("COVER_WIDTH", 0.84)
 COVER_H = env_float("COVER_HEIGHT", 0.50)
 COVER_DARKEN = env_float("COVER_DARKEN", 0.32)
+
+# Where finished videos go: "drive" (default) = Google Drive folder via the
+# HEM Drive Upload web app (drive_upload/Code.gs). "tiktok" = TikTok API below.
+POST_TARGET = (os.getenv("POST_TARGET") or "drive").strip().lower()
 
 # "inbox"  = video lands in your TikTok inbox/drafts, you tap Post (works before audit)
 # "direct" = posts straight to the profile (needs TikTok's audit for public posts)
@@ -453,7 +461,54 @@ def render_video(quote, highlight=None, style_name=None):
 
 
 # --------------------------------------------------------------------------
-# Step 3: TikTok Content Posting API
+# Step 3 (default): Google Drive via the HEM Drive Upload web app
+# --------------------------------------------------------------------------
+def drive_file_name(package):
+    now = datetime.datetime.now(LOCAL_TZ)
+    words = re.sub(r"[^A-Za-z0-9' ]", "", package["quote"]).split()[:6]
+    return f"{now:%Y-%m-%d %I%M %p} - {' '.join(words)}"
+
+
+def caption_text(package):
+    return (f"{package['caption']}\n\n{' '.join(package['hashtags'])}\n\n"
+            f"Quote: {package['quote']}\n")
+
+
+def upload_to_drive(package):
+    url = os.environ["DRIVE_UPLOAD_URL"].strip()
+    payload = {
+        "key": os.environ["DRIVE_UPLOAD_KEY"].strip(),
+        "name": drive_file_name(package),
+        "caption_text": caption_text(package),
+        "video_b64": base64.b64encode(OUTPUT.read_bytes()).decode("ascii"),
+    }
+    size = OUTPUT.stat().st_size
+    last_error = ""
+    for attempt in range(1, 4):  # bounded retries
+        try:
+            # Apps Script answers with a redirect to the result; requests follows it.
+            resp = requests.post(url, json=payload, timeout=180, allow_redirects=True)
+            body = resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            log(f"Drive upload attempt {attempt} failed: {last_error}")
+            time.sleep(10 * attempt)
+            continue
+        if body.get("ok"):
+            if int(body.get("size") or 0) != size:
+                raise RuntimeError(f"Drive saved {body.get('size')} bytes but the video is {size} bytes")
+            log(f"Saved to Google Drive: {payload['name']}.mp4 ({size / 1_048_576:.1f} MB)")
+            return body
+        last_error = str(body.get("error"))
+        if "key" in last_error:
+            break  # a wrong key won't fix itself
+        log(f"Drive upload attempt {attempt} rejected: {last_error}")
+        time.sleep(10 * attempt)
+    raise RuntimeError(f"Google Drive upload failed: {last_error}")
+
+
+# --------------------------------------------------------------------------
+# Step 3 (optional): TikTok Content Posting API
 # --------------------------------------------------------------------------
 def tiktok_data(resp, step):
     """Unwrap a TikTok API response or raise a readable error."""
@@ -629,13 +684,19 @@ def main():
     if not os.getenv("ANTHROPIC_API_KEY"):
         raise RuntimeError("ANTHROPIC_API_KEY secret is not set")
 
-    # Stop BEFORE spending Anthropic credits if TikTok isn't connected, and fail loudly
-    # (red run + email) instead of quietly making videos that never get posted.
-    missing = [k for k in ("TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "TIKTOK_REFRESH_TOKEN") if not os.getenv(k)]
+    # Stop BEFORE spending Anthropic credits if the destination isn't connected, and fail
+    # loudly (red run + email) instead of quietly making videos that go nowhere.
+    if POST_TARGET == "tiktok":
+        needed, how = ("TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "TIKTOK_REFRESH_TOKEN"), \
+            "Run the 'TikTok Auth (one-time)' workflow to connect it (see SETUP.md)."
+    else:
+        needed, how = ("DRIVE_UPLOAD_URL", "DRIVE_UPLOAD_KEY"), \
+            "Set up the HEM Drive Upload web app (see SETUP.md)."
+    missing = [k for k in needed if not os.getenv(k)]
     if missing:
         raise RuntimeError(
-            "TikTok is not connected yet - missing secret(s): " + ", ".join(missing) +
-            ". Nothing was generated or posted. Run the 'TikTok Auth (one-time)' workflow to connect it (see SETUP.md step 5)."
+            f"{POST_TARGET} is not connected yet - missing secret(s): " + ", ".join(missing) +
+            ". Nothing was generated. " + how
         )
 
     history = load_history()
@@ -660,13 +721,21 @@ def main():
             fh.write(f"## ✅ Video made\n\n**Quote:** {package['quote']}\n\n**Caption:** {package['caption']}\n\n"
                      f"**Hashtags:** {' '.join(package['hashtags'])}\n\nDownload it under **Artifacts** below.\n")
 
-    record["publish_id"] = post_to_tiktok(package, duration)
-    record["posted"] = True
-    save_history(history)
-
-    if summary_path:
-        with open(summary_path, "a", encoding="utf-8") as fh:
-            fh.write(f"\n## \U0001F4E4 Sent to TikTok ({POST_MODE} mode)\n\nPublish ID: {record['publish_id']}\n")
+    if POST_TARGET == "tiktok":
+        record["publish_id"] = post_to_tiktok(package, duration)
+        record["posted"] = True
+        save_history(history)
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write(f"\n## \U0001F4E4 Sent to TikTok ({POST_MODE} mode)\n\nPublish ID: {record['publish_id']}\n")
+    else:
+        result = upload_to_drive(package)
+        record["drive_file_id"] = result["id"]
+        save_history(history)
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write(f"\n## \U0001F4C1 Saved to Google Drive\n\n[Open video]({result['url']}) — "
+                         "post it from the HEM TikTok Videos folder.\n")
 
 
 if __name__ == "__main__":

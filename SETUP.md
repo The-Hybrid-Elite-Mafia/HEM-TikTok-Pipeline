@@ -13,6 +13,20 @@ history.json                    ← past quotes (auto-updated every run)
 ```
 GitHub's website only accepts uploads up to 25 MB. If 322683.mp4 is bigger, it has to be pushed with git.
 
+## 0. Where videos go now: Google Drive (default)
+Every run saves the finished video plus a caption .txt into the Drive folder
+**HEM TikTok Videos** (Steven's Google Drive). Steven posts them to TikTok himself.
+
+How it connects: `drive_upload/Code.gs` is a small Google Apps Script web app running under
+Steven's Google account. The pipeline sends it each video with a secret key.
+- The key is kept in `upload-key.txt` inside the HEM TikTok Videos folder (always retrievable)
+  and in the GitHub secret `DRIVE_UPLOAD_KEY`.
+- The web app's `/exec` address is in the GitHub secret `DRIVE_UPLOAD_URL`.
+- To go back to the TikTok API later, add the variable `POST_TARGET` = `tiktok`.
+
+Set up once: script.google.com → New project → paste `drive_upload/Code.gs` → Deploy →
+New deployment → Web app → Execute as **Me**, access **Anyone** → Authorize → copy the `/exec` URL.
+
 ## 1. Keep your own copies FIRST
 GitHub Secrets are write-only — you can never read them back. Before pasting anything into GitHub,
 save these in a password manager or a private note you control:
